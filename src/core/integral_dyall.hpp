@@ -27,6 +27,98 @@ using namespace std;
 
 namespace block2 {
 
+// Dyall Hamiltonian in a general spin-orbital basis ordered as inactive,
+// active, external. The active 1-PDM is <a^+_r a_s> for one reference state.
+template <typename FL> struct GeneralDyallFCIDUMP : FCIDUMP<FL> {
+    typedef typename FCIDUMP<FL>::FP FP;
+
+    GeneralDyallFCIDUMP(const shared_ptr<FCIDUMP<FL>> &fcidump,
+                       uint16_t n_inactive, uint16_t n_external,
+                       const GMatrix<FL> &pdm1)
+        : fcidump(fcidump), n_inactive(n_inactive) {
+        if (fcidump == nullptr || fcidump->uhf ||
+            (int)n_inactive + n_external >= fcidump->n_sites())
+            throw invalid_argument("Invalid spin-orbital Dyall partition");
+        const uint16_t n = fcidump->n_sites();
+        n_occupied = n - n_external;
+        const uint16_t n_active = n_occupied - n_inactive;
+        if (pdm1.m != n_active || pdm1.n != n_active ||
+            fcidump->n_elec() < n_inactive ||
+            fcidump->n_elec() > n_occupied)
+            throw invalid_argument("Invalid active-space Dyall 1-PDM dimensions");
+        const FP tol = sqrt(numeric_limits<FP>::epsilon());
+        FP trace = 0;
+        for (uint16_t r = 0; r < n_active; r++) {
+            trace += xreal<FL>(pdm1(r, r));
+            for (uint16_t s = 0; s <= r; s++) {
+                const FP err = abs(pdm1(r, s) - xconj<FL>(pdm1(s, r)));
+                if (!isfinite(err) || err > tol)
+                    throw invalid_argument("Dyall 1-PDM must be Hermitian");
+            }
+        }
+        if (abs(trace - (fcidump->n_elec() - n_inactive)) > tol)
+            throw invalid_argument("Dyall 1-PDM has the wrong trace");
+        this->params = fcidump->params;
+        this->data = nullptr;
+        this->general = true;
+        h1e.resize((size_t)n * n);
+        for (uint16_t p = 0; p < n; p++)
+            for (uint16_t q = 0; q < n; q++) {
+                if ((p < n_inactive) != (q < n_inactive) ||
+                    (p >= n_occupied) != (q >= n_occupied))
+                    continue;
+                FL &h = h1e[(size_t)p * n + q];
+                h = fcidump->t(p, q);
+                for (uint16_t i = 0; i < n_inactive; i++)
+                    h += antisymmetrized(p, q, i, i);
+                if (!active(p))
+                    for (uint16_t r = n_inactive; r < n_occupied; r++)
+                        for (uint16_t s = n_inactive; s < n_occupied; s++)
+                            h += pdm1(r - n_inactive, s - n_inactive) *
+                                 antisymmetrized(p, q, r, s);
+            }
+        FL shift = 0;
+        for (uint16_t i = 0; i < n_inactive; i++) {
+            shift += fcidump->t(i, i) - t(i, i);
+            for (uint16_t j = 0; j < n_inactive; j++)
+                shift += FP(0.5) * antisymmetrized(i, i, j, j);
+        }
+        this->const_e = fcidump->e();
+        this->const_e += xreal<FL>(shift);
+    }
+
+    FL t(uint16_t i, uint16_t j) const override {
+        return h1e[(size_t)i * fcidump->n_sites() + j];
+    }
+    FL t(uint8_t, uint16_t i, uint16_t j) const override { return t(i, j); }
+    FL v(uint16_t i, uint16_t j, uint16_t k, uint16_t l) const override {
+        return active(i) && active(j) && active(k) && active(l)
+                   ? fcidump->v(i, j, k, l)
+                   : FL(0);
+    }
+    FL v(uint8_t, uint8_t, uint16_t i, uint16_t j, uint16_t k,
+         uint16_t l) const override {
+        return v(i, j, k, l);
+    }
+    shared_ptr<FCIDUMP<FL>> deep_copy() const override {
+        return make_shared<GeneralDyallFCIDUMP>(*this);
+    }
+    void deallocate() override {}
+
+  private:
+    const shared_ptr<FCIDUMP<FL>> fcidump;
+    const uint16_t n_inactive;
+    uint16_t n_occupied;
+    vector<FL> h1e;
+
+    bool active(uint16_t p) const {
+        return p >= n_inactive && p < n_occupied;
+    }
+    FL antisymmetrized(uint16_t p, uint16_t q, uint16_t r, uint16_t s) const {
+        return fcidump->v(p, q, r, s) - fcidump->v(p, s, r, q);
+    }
+};
+
 struct DyallFCIDUMP : FCIDUMP<double> {
     using FCIDUMP<double>::params;
     using FCIDUMP<double>::data;

@@ -333,6 +333,10 @@ IF (${USE_BIG_SITE})
             SET(PYBIND_SRCS ${BIG_SITE_PYBIND_SRCS_U} ${PYBIND_SRCS})
             SET(PYBIND_BIG_SITE_SRCS ${BIG_SITE_PYBIND_SRCS_U} ${PYBIND_BIG_SITE_SRCS})
         ENDIF()
+        IF(${USE_SG} AND ${USE_COMPLEX})
+            FILE(GLOB_RECURSE BIG_SITE_SRCS_GZ src/instantiation/big_site_gz/*.cpp)
+            SET(SRCS ${BIG_SITE_SRCS_GZ} ${SRCS})
+        ENDIF()
     ENDIF()
     SET(BIG_SITE_FLAG "-D_USE_BIG_SITE")
 ELSE()
@@ -888,6 +892,7 @@ IF (${BUILD_TEST})
             unit_test/test_dmrg_1site_n2_sto3g.cpp unit_test/test_dmrg_sa_1site_n2_sto3g.cpp
             unit_test/test_dmrg_sa_n2_sto3g.cpp unit_test/test_dmrg_sa_tto_n2_sto3g.cpp
             unit_test/test_csf_space.cpp unit_test/test_det_n2_sto3g.cpp
+            unit_test/test_sgf_big_site.cpp
             unit_test/test_wick_ccsd.cpp unit_test/test_wick_ghf.cpp 
             unit_test/test_wick_ic_nevpt2.cpp unit_test/test_wick_sc_nevpt2.cpp
             unit_test/test_wick_uga_ccsd.cpp unit_test/test_npdm_*.cpp)

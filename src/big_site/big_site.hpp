@@ -94,7 +94,7 @@ template <typename S, typename FL> struct SimplifiedBigSite : BigSite<S, FL> {
                 dynamic_pointer_cast<OpElement<S, FL>>(p.first);
             if (p.second != nullptr) {
                 shared_ptr<OpElement<S, FL>> ref_op = (*rule)(op)->op;
-                if (kops.count(ref_op) && (kops.at(ref_op)->factor == 0 ||
+                if (kops.count(ref_op) && (kops.at(ref_op)->factor == FL(0) ||
                                            kops.at(ref_op)->norm() < TINY))
                     p.second->factor = 0;
             } else

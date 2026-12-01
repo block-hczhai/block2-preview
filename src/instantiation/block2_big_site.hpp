@@ -31,6 +31,17 @@
 #include "block2_core.hpp"
 #include "block2_dmrg.hpp"
 
+#if defined(_USE_BIG_SITE) && defined(_USE_SG) && defined(_USE_COMPLEX)
+#include "../big_site/sci_fock_big_site_sg.hpp"
+
+extern template struct block2::BigSite<block2::SGF, std::complex<double>>;
+extern template struct block2::SimplifiedBigSite<block2::SGF, std::complex<double>>;
+extern template struct block2::SCIFockBigSite<block2::SGF, std::complex<double>>;
+extern template struct block2::HamiltonianQCBigSite<block2::SGF, std::complex<double>>;
+extern template struct block2::DMRGBigSite<block2::SGF, std::complex<double>, std::complex<double>>;
+extern template struct block2::LinearBigSite<block2::SGF, std::complex<double>, std::complex<double>>;
+#endif
+
 #ifdef _USE_SU2SZ
 
 // big_site.hpp

@@ -4428,6 +4428,8 @@ template <typename S, typename FL, typename FLS> struct MovingEnvironment {
                 for (size_t k = 0; k < new_wfns.size(); k++)
                     new_wfns[k]->normalize();
         } else {
+            for (int i = 0; i < dm->info->n; i++)
+                GMatrixFunctions<FLS>::conjugate((*dm)[i]);
             for (int i = 0; i < kk; i++) {
                 for (ubond_t j = 0; j < im[i]; j++)
                     GMatrixFunctions<FLS>::copy(

@@ -108,7 +108,7 @@ struct CSROperatorFunctions : OperatorFunctions<S, FL> {
         assert(rot_ket->get_type() != SparseMatrixTypes::CSR);
         shared_ptr<CSRSparseMatrix<S, FL>> ca =
             dynamic_pointer_cast<CSRSparseMatrix<S, FL>>(a);
-        scale = scale * a->factor * rot_bra->factor * rot_ket->factor;
+        scale = scale * a->factor * xconj<FL>(rot_bra->factor) * rot_ket->factor;
         assert(c->factor == (FP)1.0);
         if (abs(scale) < TINY)
             return;
@@ -122,7 +122,7 @@ struct CSROperatorFunctions : OperatorFunctions<S, FL> {
             int ibra = rot_bra->info->find_state(cq);
             int iket = rot_ket->info->find_state(cqprime);
             GCSRMatrixFunctions<FL>::rotate((*ca)[ia], (*c)[ic],
-                                            (*rot_bra)[ibra], !trans,
+                                            (*rot_bra)[ibra], (int)!trans | 2,
                                             (*rot_ket)[iket], trans, scale);
         }
     }

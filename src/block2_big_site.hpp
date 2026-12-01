@@ -30,6 +30,10 @@
 #include "big_site/sci_fock_determinant.hpp"
 #include "big_site/sweep_algorithm_big_site.hpp"
 
+#if defined(_USE_BIG_SITE) && defined(_USE_SG) && defined(_USE_COMPLEX)
+#include "big_site/sci_fock_big_site_sg.hpp"
+#endif
+
 #ifdef _EXPLICIT_TEMPLATE
 #include "instantiation/block2_big_site.hpp"
 #endif
