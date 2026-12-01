@@ -27,7 +27,7 @@ template <typename S, typename FL>
 struct SCIFockBigSite<S, FL, typename enable_if<is_same<S, SGF>::value>::type>
     : BigSite<S, FL> {
   private:
-    // Internal 0/1/2-electron basis; |ab> = C_a C_b |0>, a < b.
+    // The same colex basis labels particles on the right and holes on the left.
     struct SCIFockSpace {
         const uint32_t n_spinors;
 
@@ -120,17 +120,17 @@ struct SCIFockBigSite<S, FL, typename enable_if<is_same<S, SGF>::value>::type>
                                std::shared_ptr<SparseMatrix<S, FL>>> OpMap;
 
     SCIFockBigSite(int n_orbs_total, int n_orbs_block, bool is_right,
-                     const std::shared_ptr<FCIDUMP<FL>> &fcidump,
-                     const std::vector<typename S::pg_t> &orb_sym,
-                     int max_electrons = 2,
-                     uint64_t max_operator_bytes = uint64_t(1) << 30)
-        : BigSite<S, FL>(n_orbs_block), space_(n_orbs_block),
-          fcidump_(fcidump), offset_(n_orbs_total - n_orbs_block),
+                   const std::shared_ptr<FCIDUMP<FL>> &fcidump,
+                   const std::vector<typename S::pg_t> &orb_sym,
+                   int max_electrons = 2,
+                   uint64_t max_operator_bytes = uint64_t(1) << 30)
+        : BigSite<S, FL>(n_orbs_block), space_(n_orbs_block), fcidump_(fcidump),
+          is_right_(is_right), offset_(is_right ? n_orbs_total - n_orbs_block : 0),
           max_operator_bytes_(max_operator_bytes) {
-        if (!is_right || max_electrons != 2)
+        if (max_electrons != 2)
             throw std::invalid_argument(
-                "SCIFockBigSite supports a right 0/1/2-electron block only");
-        if (n_orbs_total <= 0 || n_orbs_total > 4096 || offset_ < 0 ||
+                "SCIFockBigSite requires a 0/1/2-particle or hole space");
+        if (n_orbs_total < n_orbs_block || n_orbs_total > 4096 ||
             !fcidump || fcidump->n_sites() != n_orbs_total || fcidump->uhf)
             throw std::invalid_argument(
                 "SCIFockBigSite integral/layout or SiteIndex capacity mismatch");
@@ -140,12 +140,15 @@ struct SCIFockBigSite<S, FL, typename enable_if<is_same<S, SGF>::value>::type>
             throw std::invalid_argument("SCIFockBigSite requires full C1 labels");
         if (max_operator_bytes == 0)
             throw std::invalid_argument("SCIFockBigSite needs an operator budget");
+        if (!is_right_)
+            initialize_hole_hamiltonian();
         initialize_basis_and_op_infos();
     }
 
     void get_site_ops(uint16_t m, OpMap &requested) const override {
-        if (m != offset_)
-            throw std::invalid_argument("SCIFockBigSite requires a right-only layout");
+        // A left BigSite may fold several orbitals before the right endpoint.
+        if (is_right_ ? m > offset_ : m != 0)
+            throw std::invalid_argument("SCIFockBigSite must be at an endpoint");
         // Validate the whole batch before constructing or caching any matrix.
         for (const auto &p : requested) {
             auto op = std::dynamic_pointer_cast<Operator>(p.first);
@@ -171,8 +174,11 @@ struct SCIFockBigSite<S, FL, typename enable_if<is_same<S, SGF>::value>::type>
   private:
     SCIFockSpace space_;
     std::shared_ptr<FCIDUMP<FL>> fcidump_;
+    const bool is_right_;
     const int offset_;
     const uint64_t max_operator_bytes_;
+    std::vector<FL> hole_h1e_;
+    FL full_energy_ = 0;
     mutable uint64_t operator_bytes_ = 0;
     mutable std::unordered_map<
         std::shared_ptr<OpExpr<S>>,
@@ -193,9 +199,11 @@ struct SCIFockBigSite<S, FL, typename enable_if<is_same<S, SGF>::value>::type>
     void initialize_basis_and_op_infos() {
         this->basis = std::make_shared<StateInfo<S>>();
         this->basis->allocate(space_.n_pairs() == 0 ? 2 : 3);
-        for (int n = 0; n < this->basis->n; ++n) {
-            this->basis->quanta[n] = S(n, 0);
-            this->basis->n_states[n] = ubond_t(space_.sector_dimension(n));
+        for (int k = 0; k < this->basis->n; ++k) {
+            const int n = is_right_ ? k : this->basis->n - 1 - k;
+            const int n_elec = is_right_ ? n : int(space_.n_spinors) - n;
+            this->basis->quanta[k] = S(n_elec, 0);
+            this->basis->n_states[k] = ubond_t(space_.sector_dimension(n));
         }
         this->basis->n_states_total = total_bond_t(space_.dimension());
         auto alloc = std::make_shared<VectorAllocator<uint32_t>>();
@@ -241,45 +249,83 @@ struct SCIFockBigSite<S, FL, typename enable_if<is_same<S, SGF>::value>::type>
                 "SCIFockBigSite operator indices/quantum label mismatch");
         for (int i = 0; i < size; ++i)
             if (op.site_index[i] >= fcidump_->n_sites() ||
-                (local && op.site_index[i] < offset_))
+                (local && (op.site_index[i] < offset_ ||
+                           op.site_index[i] >= offset_ + space_.n_spinors)))
                 throw std::out_of_range("SCIFockBigSite operator orbital");
     }
 
+    // Normal-order the local Hamiltonian relative to the filled core.
+    void initialize_hole_hamiltonian() {
+        const uint32_t n = space_.n_spinors;
+        hole_h1e_.resize(size_t(n) * n);
+        for (uint32_t a = 0; a < n; ++a)
+            for (uint32_t b = 0; b < n; ++b) {
+                FL contraction = 0;
+                for (uint32_t i = 0; i < n; ++i)
+                    contraction += fcidump_->v(b, a, i, i) -
+                                   fcidump_->v(b, i, i, a);
+                hole_h1e_[size_t(a) * n + b] = -fcidump_->t(b, a) - contraction;
+                if (a == b)
+                    full_energy_ += fcidump_->t(a, a) + FP(0.5) * contraction;
+            }
+    }
+
     FL h(uint32_t a, uint32_t b) const {
+        if (!is_right_)
+            return hole_h1e_[size_t(a) * space_.n_spinors + b];
         return fcidump_->t(uint16_t(offset_ + a), uint16_t(offset_ + b));
     }
     FL h2(uint32_t a, uint32_t b, uint32_t c, uint32_t d) const {
         const uint16_t aa = uint16_t(offset_ + a), bb = uint16_t(offset_ + b);
         const uint16_t cc = uint16_t(offset_ + c), dd = uint16_t(offset_ + d);
-        FL value = fcidump_->v(aa, cc, bb, dd) - fcidump_->v(aa, dd, bb, cc);
+        FL value = is_right_
+                       ? fcidump_->v(aa, cc, bb, dd) - fcidump_->v(aa, dd, bb, cc)
+                       : fcidump_->v(cc, aa, dd, bb) - fcidump_->v(dd, aa, cc, bb);
         if (b == d) value += h(a, c);
         if (b == c) value -= h(a, d);
         if (a == d) value -= h(b, c);
         if (a == c) value += h(b, d);
         return value;
     }
+    // Contraction of the cubic R term supplies the filled-core contribution.
+    FL r_linear(uint16_t i, uint32_t a) const {
+        const uint16_t aa = uint16_t(offset_ + a);
+        FL value = FP(0.5) * fcidump_->t(i, aa);
+        if (!is_right_) {
+            for (uint32_t j = 0; j < space_.n_spinors; ++j)
+                value += fcidump_->v(i, aa, j, j) - fcidump_->v(i, j, j, aa);
+            value = xconj<FL>(value);
+        }
+        return value;
+    }
     FL r_element(uint16_t i, uint32_t x, uint32_t a, uint32_t b) const {
         const uint16_t xx = uint16_t(offset_ + x);
         const uint16_t aa = uint16_t(offset_ + a), bb = uint16_t(offset_ + b);
         FL value = fcidump_->v(i, aa, xx, bb) - fcidump_->v(i, bb, xx, aa);
-        if (x == b) value += FP(0.5) * fcidump_->t(i, aa);
-        if (x == a) value -= FP(0.5) * fcidump_->t(i, bb);
+        if (!is_right_)
+            value = -xconj<FL>(value);
+        if (x == b) value += r_linear(i, a);
+        if (x == a) value -= r_linear(i, b);
         return value;
     }
     FL p_element(uint16_t i, uint16_t j, uint32_t a, uint32_t b) const {
         const uint16_t aa = uint16_t(offset_ + a), bb = uint16_t(offset_ + b);
-        return fcidump_->v(i, aa, j, bb) - fcidump_->v(i, bb, j, aa);
+        FL value = fcidump_->v(i, aa, j, bb) - fcidump_->v(i, bb, j, aa);
+        return is_right_ ? value : -xconj<FL>(value);
     }
 
     template <typename Q, typename Emit>
-    void one_body_row(int n, uint64_t row, const Q &q, const Emit &emit) const {
-        if (n == 1) {
+    void one_body_row(int n, uint64_t row, const Q &q, FL shift,
+                      const Emit &emit) const {
+        if (n == 0)
+            emit(row, shift);
+        else if (n == 1) {
             for (uint32_t c = 0; c < space_.n_spinors; ++c)
-                emit(c, q(uint32_t(row), c));
+                emit(c, q(uint32_t(row), c) + (row == c ? shift : FL(0)));
         } else if (n == 2) {
             const auto ab = space_.pair(row);
             const uint32_t a = ab[0], b = ab[1];
-            emit(row, FL(q(a, a) + q(b, b)));
+            emit(row, FL(q(a, a) + q(b, b)) + shift);
             for (uint32_t x = 0; x < space_.n_spinors; ++x) {
                 if (x == a || x == b) continue;
                 emit(SCIFockSpace::pair_index(std::min(x, b), std::max(x, b)),
@@ -295,48 +341,70 @@ struct SCIFockBigSite<S, FL, typename enable_if<is_same<S, SGF>::value>::type>
                       const Emit &emit) const {
         const uint16_t i = op.site_index.size() ? op.site_index[0] : 0;
         const uint16_t j = op.site_index.size() > 1 ? op.site_index[1] : 0;
+        // On the filled reference, hole creation is electron annihilation.
+        if (!is_right_) {
+            bra_n = int(space_.n_spinors) - bra_n;
+            ket_n = int(space_.n_spinors) - ket_n;
+        }
         if (op.name == OpNames::I) {
             emit(row, FL(1));
         } else if (op.name == OpNames::H) {
-            if (bra_n == 1)
+            if (bra_n == 0)
+                emit(row, full_energy_);
+            else if (bra_n == 1)
                 for (uint32_t c = 0; c < space_.n_spinors; ++c)
-                    emit(c, h(uint32_t(row), c));
+                    emit(c, h(uint32_t(row), c) +
+                                (row == c ? full_energy_ : FL(0)));
             else if (bra_n == 2) {
                 const auto ab = space_.pair(row);
                 for (uint32_t d = 1; d < space_.n_spinors; ++d)
                     for (uint32_t c = 0; c < d; ++c)
                         emit(SCIFockSpace::pair_index(c, d),
-                             h2(ab[0], ab[1], c, d));
+                             h2(ab[0], ab[1], c, d) +
+                                 (ab[0] == c && ab[1] == d ? full_energy_
+                                                           : FL(0)));
             }
-        } else if (op.name == OpNames::R) {
+        } else if (op.name == (is_right_ ? OpNames::R : OpNames::RD)) {
             if (bra_n == 0)
                 for (uint32_t a = 0; a < space_.n_spinors; ++a)
-                    emit(a, FP(0.5) * fcidump_->t(i, uint16_t(offset_ + a)));
+                    emit(a, r_linear(i, a));
             else
                 for (uint32_t b = 1; b < space_.n_spinors; ++b)
                     for (uint32_t a = 0; a < b; ++a)
                         emit(SCIFockSpace::pair_index(a, b),
                              r_element(i, uint32_t(row), a, b));
-        } else if (op.name == OpNames::RD) {
-            if (bra_n == 1)
-                emit(0, FP(0.5) * fcidump_->t(uint16_t(offset_ + row), i));
-            else {
+        } else if (op.name == (is_right_ ? OpNames::RD : OpNames::R)) {
+            if (bra_n == 1) {
+                const FL linear =
+                    is_right_ ? FP(0.5) * fcidump_->t(uint16_t(offset_ + row), i)
+                              : xconj<FL>(r_linear(i, uint32_t(row)));
+                emit(0, linear);
+            } else {
                 const auto ab = space_.pair(row);
                 for (uint32_t x = 0; x < space_.n_spinors; ++x)
                     emit(x, xconj<FL>(r_element(i, x, ab[0], ab[1])));
             }
-        } else if (op.name == OpNames::P) {
+        } else if (op.name == (is_right_ ? OpNames::P : OpNames::PD)) {
             for (uint32_t b = 1; b < space_.n_spinors; ++b)
                 for (uint32_t a = 0; a < b; ++a)
                     emit(SCIFockSpace::pair_index(a, b), p_element(i, j, a, b));
-        } else if (op.name == OpNames::PD) {
+        } else if (op.name == (is_right_ ? OpNames::PD : OpNames::P)) {
             const auto ab = space_.pair(row);
             emit(0, xconj<FL>(p_element(i, j, ab[0], ab[1])));
         } else if (op.name == OpNames::Q) {
-            one_body_row(bra_n, row, [&](uint32_t a, uint32_t b) {
+            const auto q = [&](uint32_t a, uint32_t b) {
                 const uint16_t aa = uint16_t(offset_ + a), bb = uint16_t(offset_ + b);
                 return fcidump_->v(i, j, aa, bb) - fcidump_->v(i, bb, aa, j);
-            }, emit);
+            };
+            FL shift = 0;
+            if (!is_right_)
+                for (uint32_t a = 0; a < space_.n_spinors; ++a)
+                    shift += q(a, a);
+            one_body_row(bra_n, row,
+                         [&](uint32_t a, uint32_t b) {
+                             return is_right_ ? q(a, b) : -q(b, a);
+                         },
+                         shift, emit);
         } else {
             uint32_t sites[4];
             bool creation[4];
@@ -364,6 +432,9 @@ struct SCIFockBigSite<S, FL, typename enable_if<is_same<S, SGF>::value>::type>
                 creation[1] = creation[3] = false; length = 4; break;
             default: throw std::logic_error("Unvalidated spinor operator");
             }
+            if (!is_right_)
+                for (int k = 0; k < length; ++k)
+                    creation[k] = !creation[k];
             int new_n = -1;
             uint64_t col = 0;
             const int sign = space_.apply_word(bra_n, row, sites, creation,
