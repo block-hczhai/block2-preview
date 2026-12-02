@@ -94,8 +94,9 @@ template <typename S, typename FL> struct SimplifiedBigSite : BigSite<S, FL> {
                 dynamic_pointer_cast<OpElement<S, FL>>(p.first);
             if (p.second != nullptr) {
                 shared_ptr<OpElement<S, FL>> ref_op = (*rule)(op)->op;
-                if (kops.count(ref_op) && (kops.at(ref_op)->factor == 0 ||
-                                           kops.at(ref_op)->norm() < TINY))
+                if (kops.count(ref_op) &&
+                    (kops.at(ref_op)->factor == (FL)0.0 ||
+                     kops.at(ref_op)->norm() < TINY))
                     p.second->factor = 0;
             } else
                 p.second = kops.at(p.first);
@@ -133,7 +134,7 @@ template <typename S, typename FL> struct ParallelBigSite : BigSite<S, FL> {
         vector<char> is_zero(ops.size());
         int ii = 0;
         for (auto &p : ops)
-            is_zero[ii++] = p.second->factor == 0;
+            is_zero[ii++] = p.second->factor == (FL)0.0;
         rule->comm->allreduce_logical_or(is_zero.data(), is_zero.size());
         ii = 0;
         for (auto &p : ops)

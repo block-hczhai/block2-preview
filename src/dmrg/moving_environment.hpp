@@ -4437,6 +4437,7 @@ template <typename S, typename FL, typename FLS> struct MovingEnvironment {
                         GMatrix<FLS>(
                             &(*dm)[ss[iss + j].first](ss[iss + j].second, 0), 1,
                             (*rot_mat)[i].n));
+                GMatrixFunctions<FLS>::conjugate((*rot_mat)[i]);
                 for (size_t k = 0; k < wfns.size(); k++)
                     for (int j = 0; j < wfns[k]->n; j++)
                         for (int iww = 0;
