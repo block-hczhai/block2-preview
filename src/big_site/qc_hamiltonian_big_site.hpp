@@ -104,7 +104,7 @@ struct HamiltonianQCBigSite : HamiltonianQC<S, FL> {
     }
     int get_n_orbs_left() const override { return n_orbs_left; }
     int get_n_orbs_right() const override { return n_orbs_right; }
-    void set_mu(double mu) override {
+    void set_mu(FL mu) override {
         this->mu = mu;
         full_hamil->set_mu(mu);
     }
