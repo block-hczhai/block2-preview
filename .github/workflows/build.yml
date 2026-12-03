@@ -101,6 +101,7 @@ jobs:
       - name: install requirements (linux / mpi)
         if: matrix.parallel == 'mpi' && matrix.os == 'ubuntu-24.04'
         run: |
+          sudo apt-get update
           sudo apt-get install libopenmpi-dev
           python -m pip install mpi4py
 
