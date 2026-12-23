@@ -7436,9 +7436,11 @@ class DMRGDriver:
 
         Args:
             mpoa : MPO
-                The first MPO.
+                The first MPO, requiring built with ``add_ident=False``.
+                When using ``get_qc_mpo`` with a nonzero constant term, set ``simple_const=True``.
             mpob : MPO
-                The second MPO.
+                The second MPO, requiring built with ``add_ident=False``.
+                When using ``get_qc_mpo`` with a nonzero constant term, set ``simple_const=True``.
             add_ident : bool
                 If True, the hidden identity operator will be added into the MPO. Default is True.
             iprint : int
@@ -7446,7 +7448,7 @@ class DMRGDriver:
 
         Returns:
             mpo : MPO
-                The output MPO.
+                The output MPO (= mpoa @ mpob).
         """
         bw = self.bw
         if self.mpi:

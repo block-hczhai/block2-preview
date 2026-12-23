@@ -964,7 +964,7 @@ jobs:
       - name: install requirements
         if: matrix.os != 'windows-2025-vs2026' && !endsWith(matrix.python, '-dev')
         run: |
-          python -m pip install pyscf
+          python -m pip install pyscf==2.15.0
 
       - name: install mpi
         if: matrix.os == 'ubuntu-24.04' && matrix.parallel == 'mpi'

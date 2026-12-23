@@ -35,7 +35,6 @@ using namespace std;
 
 namespace block2 {
 
-// Stack two MPOs vertically, not working for SU(2)
 template <typename S, typename FL> struct StackedMPO : MPO<S, FL> {
     typedef typename GMatrix<FL>::FP FP;
     using MPO<S, FL>::n_sites;
@@ -57,11 +56,22 @@ template <typename S, typename FL> struct StackedMPO : MPO<S, FL> {
         assert(mpoa->right_operator_exprs.size() == 0);
         assert(mpob->left_operator_exprs.size() == 0);
         assert(mpob->right_operator_exprs.size() == 0);
-        assert(mpoa->const_e == (typename const_fl_type<FL>::FL)0.0 ||
-               mpob->const_e == (typename const_fl_type<FL>::FL)0.0);
-        assert(mpoa->schemer == nullptr && mpob->schemer == nullptr);
+        if (mpoa->const_e != (typename const_fl_type<FL>::FL)0.0 ||
+            mpob->const_e != (typename const_fl_type<FL>::FL)0.0)
+            throw runtime_error("StackedMPO does not support non-zero const_e. "
+                                "Use simple_const = True instead.");
+        if (mpoa->schemer != nullptr || mpob->schemer != nullptr)
+            throw runtime_error(
+                "StackedMPO does not support conventional MPOs.");
         MPO<S, FL>::const_e = mpoa->const_e + mpob->const_e;
-        MPO<S, FL>::op = mpoa->op;
+        const S qa = mpoa->op->q_label, qb = mpob->op->q_label;
+        const S qref = (qa - qa)[0], qab = (qa + qb)[0];
+        if (qa.multiplicity() != 1 || qb.multiplicity() != 1 ||
+            mpoa->left_vacuum != qref || mpob->left_vacuum != qref)
+            throw runtime_error("StackedMPO does not support MPOs with "
+                                "non-trivial left_vacuum.");
+        MPO<S, FL>::op =
+            make_shared<OpElement<S, FL>>(OpNames::H, SiteIndex(), qab);
         MPO<S, FL>::left_vacuum = (mpoa->left_vacuum + mpob->left_vacuum)[0];
         MPO<S, FL>::tf = mpoa->tf;
         assert(mpoa->get_ancilla_type() == mpob->get_ancilla_type());
@@ -102,6 +112,7 @@ template <typename S, typename FL> struct StackedMPO : MPO<S, FL> {
                 p.second = make_shared<SparseMatrixInfo<S>>(i_alloc);
                 p.second->initialize(*basis[m], *basis[m], p.first,
                                      p.first.is_fermion());
+                p.second->template get_total_memory<FL>();
             }
             site_op_infos[m] = vector<pair<S, shared_ptr<SparseMatrixInfo<S>>>>(
                 info.begin(), info.end());
@@ -122,6 +133,13 @@ template <typename S, typename FL> struct StackedMPO : MPO<S, FL> {
         Timer _t;
         double ttotal = 0;
         int bond_max = 0;
+        vector<S> merge_qs_l, merge_qs_r;
+        vector<int> merge_offs_l, merge_offs_r;
+        S lq = mpoa->left_vacuum + mpob->left_vacuum;
+        merge_offs_r.push_back(0);
+        for (int i = 0; i < (int)lq.count(); i++)
+            merge_qs_r.push_back(lq[i]);
+        merge_offs_r.push_back((int)merge_qs_r.size());
         for (uint16_t m = 0; m < n_sites; m++) {
             _t.get_time();
             if (iprint) {
@@ -137,48 +155,66 @@ template <typename S, typename FL> struct StackedMPO : MPO<S, FL> {
             mpob->load_tensor(m);
             mpob->load_left_operators(m);
             mpob->load_right_operators(m);
-            const int xm =
-                mpoa->tensors[m]->lmat->m * mpob->tensors[m]->lmat->m;
-            const int xn =
-                mpoa->tensors[m]->lmat->n * mpob->tensors[m]->lmat->n;
+            merge_qs_l.swap(merge_qs_r), merge_offs_l.swap(merge_offs_r);
+            merge_qs_r.clear(), merge_offs_r.clear();
+            for (int ima = 0; ima < mpoa->left_operator_names[m]->n; ima++) {
+                const S sa = dynamic_pointer_cast<OpElement<S, FL>>(
+                                 mpoa->left_operator_names[m]->data[ima])
+                                 ->q_label;
+                for (int imb = 0; imb < mpob->left_operator_names[m]->n;
+                     imb++) {
+                    const S sb = dynamic_pointer_cast<OpElement<S, FL>>(
+                                     mpob->left_operator_names[m]->data[imb])
+                                     ->q_label;
+                    merge_offs_r.push_back((int)merge_qs_r.size());
+                    const S sx = sa + sb;
+                    for (int i = 0; i < (int)sx.count(); i++)
+                        merge_qs_r.push_back(sx[i]);
+                }
+            }
+            merge_offs_r.push_back((int)merge_qs_r.size());
+            const int xm = (int)merge_qs_l.size(), xn = (int)merge_qs_r.size();
             left_operator_names[m] = make_shared<SymbolicRowVector<S>>(xn);
             right_operator_names[m] = make_shared<SymbolicColumnVector<S>>(xm);
             for (int ima = 0; ima < mpoa->left_operator_names[m]->n; ima++)
                 for (int imb = 0; imb < mpob->left_operator_names[m]->n;
                      imb++) {
-                    const int imx = ima * mpob->left_operator_names[m]->n + imb;
+                    const int imz = ima * mpob->left_operator_names[m]->n + imb;
+                    const int imx = merge_offs_r[imz];
                     const auto opxa = dynamic_pointer_cast<OpElement<S, FL>>(
                         mpoa->left_operator_names[m]->data[ima]);
                     const auto opxb = dynamic_pointer_cast<OpElement<S, FL>>(
                         mpob->left_operator_names[m]->data[imb]);
-                    left_operator_names[m]->data[imx] =
-                        make_shared<OpElement<S, FL>>(
-                            OpNames::XL,
-                            SiteIndex({(uint16_t)(imx / 1000 / 1000),
-                                       (uint16_t)(imx / 1000 % 1000),
-                                       (uint16_t)(imx % 1000)},
-                                      {}),
-                            opxa->q_label + opxb->q_label,
-                            opxa->factor * opxb->factor);
+                    for (int imxx = imx; imxx < merge_offs_r[imz + 1]; imxx++)
+                        left_operator_names[m]->data[imxx] =
+                            make_shared<OpElement<S, FL>>(
+                                OpNames::XL,
+                                SiteIndex({(uint16_t)(imxx / 1000 / 1000),
+                                           (uint16_t)(imxx / 1000 % 1000),
+                                           (uint16_t)(imxx % 1000)},
+                                          {}),
+                                merge_qs_r[imxx], opxa->factor * opxb->factor);
                 }
             for (int ima = 0; ima < mpoa->right_operator_names[m]->m; ima++)
                 for (int imb = 0; imb < mpob->right_operator_names[m]->m;
                      imb++) {
-                    const int imx =
+                    const int imz =
                         ima * mpob->right_operator_names[m]->m + imb;
+                    const int imx = merge_offs_l[imz];
                     const auto opxa = dynamic_pointer_cast<OpElement<S, FL>>(
                         mpoa->right_operator_names[m]->data[ima]);
                     const auto opxb = dynamic_pointer_cast<OpElement<S, FL>>(
                         mpob->right_operator_names[m]->data[imb]);
-                    right_operator_names[m]->data[imx] =
-                        make_shared<OpElement<S, FL>>(
-                            OpNames::XR,
-                            SiteIndex({(uint16_t)(imx / 1000 / 1000),
-                                       (uint16_t)(imx / 1000 % 1000),
-                                       (uint16_t)(imx % 1000)},
-                                      {}),
-                            opxa->q_label + opxb->q_label,
-                            opxa->factor * opxb->factor);
+                    for (int imxx = imx; imxx < merge_offs_l[imz + 1]; imxx++)
+                        right_operator_names[m]->data[imxx] =
+                            make_shared<OpElement<S, FL>>(
+                                OpNames::XR,
+                                SiteIndex({(uint16_t)(imxx / 1000 / 1000),
+                                           (uint16_t)(imxx / 1000 % 1000),
+                                           (uint16_t)(imxx % 1000)},
+                                          {}),
+                                (qab - merge_qs_l[imxx])[0],
+                                opxa->factor * opxb->factor);
                 }
             if (m == 0) {
                 shared_ptr<SymbolicRowVector<S>> pmata =
@@ -191,55 +227,57 @@ template <typename S, typename FL> struct StackedMPO : MPO<S, FL> {
                     make_shared<SymbolicRowVector<S>>(xn);
                 for (int ima = 0; ima < pmata->n; ima++)
                     for (int imb = 0; imb < pmatb->n; imb++) {
-                        const int imx = ima * pmatb->n + imb;
-                        if (pmata->data[ima]->get_type() == OpTypes::Zero)
-                            pmat->data[imx] = zero;
-                        else if (pmatb->data[imb]->get_type() == OpTypes::Zero)
-                            pmat->data[imx] = zero;
-                        else {
-                            shared_ptr<OpElement<S, FL>> opel =
-                                make_shared<OpElement<S, FL>>(
-                                    OpNames::XL,
-                                    SiteIndex({(uint16_t)(imx / 1000 / 1000),
-                                               (uint16_t)(imx / 1000 % 1000),
-                                               (uint16_t)(imx % 1000)},
-                                              {}),
+                        const int imz = ima * pmatb->n + imb;
+                        const int imx = merge_offs_r[imz];
+                        for (int imxx = imx; imxx < merge_offs_r[imz + 1];
+                             imxx++)
+                            if (pmata->data[ima]->get_type() == OpTypes::Zero)
+                                pmat->data[imxx] = zero;
+                            else if (pmatb->data[imb]->get_type() ==
+                                     OpTypes::Zero)
+                                pmat->data[imxx] = zero;
+                            else {
+                                shared_ptr<OpElement<S, FL>> opel =
+                                    make_shared<OpElement<S, FL>>(
+                                        OpNames::XL,
+                                        SiteIndex(
+                                            {(uint16_t)(imxx / 1000 / 1000),
+                                             (uint16_t)(imxx / 1000 % 1000),
+                                             (uint16_t)(imxx % 1000)},
+                                            {}),
+                                        merge_qs_r[imxx]);
+                                shared_ptr<SparseMatrix<S, FL>> mata =
+                                    mpoa->tensors[m]->ops.at(
+                                        abs_value(pmata->data[ima]));
+                                shared_ptr<SparseMatrix<S, FL>> matb =
+                                    mpob->tensors[m]->ops.at(
+                                        abs_value(pmatb->data[imb]));
+                                shared_ptr<SparseMatrix<S, FL>> xmat =
+                                    make_shared<SparseMatrix<S, FL>>(d_alloc);
+                                const S q = merge_qs_r[imxx];
+                                const FL phase =
+                                    mata->info->delta_quantum.is_fermion() &&
+                                            (qb -
+                                             dynamic_pointer_cast<
+                                                 OpElement<S, FL>>(
+                                                 mpob->right_operator_names[m]
+                                                     ->data[0])
+                                                 ->q_label)
+                                                .is_fermion()
+                                        ? -1
+                                        : 1;
+                                xmat->allocate(site_op_infos_mp[m].at(q));
+                                MPO<S, FL>::tf->opf->product(0, mata, matb,
+                                                             xmat, phase);
+                                pmat->data[imxx] = opel->scalar_multiply(
                                     dynamic_pointer_cast<OpElement<S, FL>>(
                                         pmata->data[ima])
-                                            ->q_label +
-                                        dynamic_pointer_cast<OpElement<S, FL>>(
-                                            pmatb->data[imb])
-                                            ->q_label);
-                            shared_ptr<SparseMatrix<S, FL>> mata =
-                                mpoa->tensors[m]->ops.at(
-                                    abs_value(pmata->data[ima]));
-                            shared_ptr<SparseMatrix<S, FL>> matb =
-                                mpob->tensors[m]->ops.at(
-                                    abs_value(pmatb->data[imb]));
-                            shared_ptr<SparseMatrix<S, FL>> xmat =
-                                make_shared<SparseMatrix<S, FL>>(d_alloc);
-                            const S q = (mata->info->delta_quantum +
-                                         matb->info->delta_quantum)[0];
-                            const FL phase =
-                                mata->info->delta_quantum.is_fermion() &&
-                                        dynamic_pointer_cast<OpElement<S, FL>>(
-                                            mpob->right_operator_names[m]
-                                                ->data[0])
-                                            ->q_label.is_fermion()
-                                    ? -1
-                                    : 1;
-                            xmat->allocate(site_op_infos_mp[m].at(q));
-                            MPO<S, FL>::tf->opf->product(0, mata, matb, xmat,
-                                                         phase);
-                            pmat->data[imx] = opel->scalar_multiply(
-                                dynamic_pointer_cast<OpElement<S, FL>>(
-                                    pmata->data[ima])
-                                    ->factor *
-                                dynamic_pointer_cast<OpElement<S, FL>>(
-                                    pmatb->data[imb])
-                                    ->factor);
-                            opt->ops[opel] = xmat;
-                        }
+                                        ->factor *
+                                    dynamic_pointer_cast<OpElement<S, FL>>(
+                                        pmatb->data[imb])
+                                        ->factor);
+                                opt->ops[opel] = xmat;
+                            }
                     }
                 opt->lmat = opt->rmat = pmat;
             } else if (m == n_sites - 1) {
@@ -253,55 +291,61 @@ template <typename S, typename FL> struct StackedMPO : MPO<S, FL> {
                     make_shared<SymbolicColumnVector<S>>(xm);
                 for (int ima = 0; ima < pmata->m; ima++)
                     for (int imb = 0; imb < pmatb->m; imb++) {
-                        const int imx = ima * pmatb->m + imb;
-                        if (pmata->data[ima]->get_type() == OpTypes::Zero)
-                            pmat->data[imx] = zero;
-                        else if (pmatb->data[imb]->get_type() == OpTypes::Zero)
-                            pmat->data[imx] = zero;
-                        else {
-                            shared_ptr<OpElement<S, FL>> opel =
-                                make_shared<OpElement<S, FL>>(
-                                    OpNames::XR,
-                                    SiteIndex({(uint16_t)(imx / 1000 / 1000),
-                                               (uint16_t)(imx / 1000 % 1000),
-                                               (uint16_t)(imx % 1000)},
-                                              {}),
+                        const int imz = ima * pmatb->m + imb;
+                        const int imx = merge_offs_l[imz];
+                        for (int imxx = imx; imxx < merge_offs_l[imz + 1];
+                             imxx++)
+                            if (pmata->data[ima]->get_type() == OpTypes::Zero)
+                                pmat->data[imxx] = zero;
+                            else if (pmatb->data[imb]->get_type() ==
+                                     OpTypes::Zero)
+                                pmat->data[imxx] = zero;
+                            else {
+                                const S q = (qab - merge_qs_l[imxx])[0];
+                                shared_ptr<OpElement<S, FL>> opel =
+                                    make_shared<OpElement<S, FL>>(
+                                        OpNames::XR,
+                                        SiteIndex(
+                                            {(uint16_t)(imxx / 1000 / 1000),
+                                             (uint16_t)(imxx / 1000 % 1000),
+                                             (uint16_t)(imxx % 1000)},
+                                            {}),
+                                        q);
+                                shared_ptr<SparseMatrix<S, FL>> mata =
+                                    mpoa->tensors[m]->ops.at(
+                                        abs_value(pmata->data[ima]));
+                                shared_ptr<SparseMatrix<S, FL>> matb =
+                                    mpob->tensors[m]->ops.at(
+                                        abs_value(pmatb->data[imb]));
+                                shared_ptr<SparseMatrix<S, FL>> xmat =
+                                    make_shared<SparseMatrix<S, FL>>(d_alloc);
+                                const FL phase =
+                                    mata->info->delta_quantum.is_fermion() &&
+                                            (qb -
+                                             dynamic_pointer_cast<
+                                                 OpElement<S, FL>>(
+                                                 mpob->right_operator_names[m]
+                                                     ->data[imb])
+                                                 ->q_label)
+                                                .is_fermion()
+                                        ? -1
+                                        : 1;
+                                const FP factor = (FP)sqrt(
+                                    (double)q.multiplicity() /
+                                    (mata->info->delta_quantum.multiplicity() *
+                                     matb->info->delta_quantum.multiplicity()));
+                                xmat->allocate(site_op_infos_mp[m].at(q));
+                                MPO<S, FL>::tf->opf->product(
+                                    0, mata, matb, xmat, phase * factor);
+                                pmat->data[imxx] = opel->scalar_multiply(
                                     dynamic_pointer_cast<OpElement<S, FL>>(
                                         pmata->data[ima])
-                                            ->q_label +
-                                        dynamic_pointer_cast<OpElement<S, FL>>(
-                                            pmatb->data[imb])
-                                            ->q_label);
-                            shared_ptr<SparseMatrix<S, FL>> mata =
-                                mpoa->tensors[m]->ops.at(
-                                    abs_value(pmata->data[ima]));
-                            shared_ptr<SparseMatrix<S, FL>> matb =
-                                mpob->tensors[m]->ops.at(
-                                    abs_value(pmatb->data[imb]));
-                            shared_ptr<SparseMatrix<S, FL>> xmat =
-                                make_shared<SparseMatrix<S, FL>>(d_alloc);
-                            const S q = (mata->info->delta_quantum +
-                                         matb->info->delta_quantum)[0];
-                            const FL phase =
-                                mata->info->delta_quantum.is_fermion() &&
-                                        dynamic_pointer_cast<OpElement<S, FL>>(
-                                            mpob->right_operator_names[m]
-                                                ->data[imb])
-                                            ->q_label.is_fermion()
-                                    ? -1
-                                    : 1;
-                            xmat->allocate(site_op_infos_mp[m].at(q));
-                            MPO<S, FL>::tf->opf->product(0, mata, matb, xmat,
-                                                         phase);
-                            pmat->data[imx] = opel->scalar_multiply(
-                                dynamic_pointer_cast<OpElement<S, FL>>(
-                                    pmata->data[ima])
-                                    ->factor *
-                                dynamic_pointer_cast<OpElement<S, FL>>(
-                                    pmatb->data[imb])
-                                    ->factor);
-                            opt->ops[opel] = xmat;
-                        }
+                                        ->factor *
+                                    dynamic_pointer_cast<OpElement<S, FL>>(
+                                        pmatb->data[imb])
+                                        ->factor);
+                                opt->ops[opel] = xmat;
+                            }
                     }
                 opt->lmat = opt->rmat = pmat;
             } else {
@@ -313,34 +357,28 @@ template <typename S, typename FL> struct StackedMPO : MPO<S, FL> {
                         mpob->tensors[m]->lmat);
                 shared_ptr<SymbolicMatrix<S>> pmat =
                     make_shared<SymbolicMatrix<S>>(xm, xn);
-                pmat->indices.resize(pmata->indices.size() *
-                                     pmatb->indices.size());
-                pmat->data.resize(pmata->indices.size() *
-                                  pmatb->indices.size());
-                vector<shared_ptr<SparseMatrix<S, FL>>> mats(
-                    pmata->indices.size() * pmatb->indices.size());
-                const size_t nimx = pmat->data.size(),
-                             nimx_pt = (nimx + ntg - 1) / ntg;
+                const size_t nimx =
+                    pmata->indices.size() * pmatb->indices.size();
+                vector<vector<pair<int, int>>> loc_idxs(ntg);
+                vector<vector<S>> loc_q_labels(ntg);
+                vector<vector<shared_ptr<SparseMatrix<S, FL>>>> loc_mats(ntg);
 #pragma omp parallel num_threads(ntg)
                 {
                     shared_ptr<VectorAllocator<FP>> xd_alloc =
                         make_shared<VectorAllocator<FP>>();
                     const int tid = threading->get_thread_id();
-                    const size_t imx_st = tid * nimx_pt,
-                                 imx_ed = min(nimx, (tid + 1) * nimx_pt);
-                    for (size_t imx = imx_st; imx < imx_ed; imx++) {
+
+#pragma omp for schedule(static)
+                    for (int64_t imx = 0; imx < (int64_t)nimx; imx++) {
                         const size_t ima = imx / pmatb->indices.size(),
                                      imb = imx % pmatb->indices.size();
-                        pmat->indices[imx] =
-                            make_pair(pmata->indices[ima].first * pmatb->m +
-                                          pmatb->indices[imb].first,
-                                      pmata->indices[ima].second * pmatb->n +
-                                          pmatb->indices[imb].second);
+                        const int ilz = pmata->indices[ima].first * pmatb->m +
+                                        pmatb->indices[imb].first;
+                        const int irz = pmata->indices[ima].second * pmatb->n +
+                                        pmatb->indices[imb].second;
                         if (pmata->data[ima]->get_type() == OpTypes::Zero ||
-                            pmatb->data[imb]->get_type() == OpTypes::Zero) {
-                            pmat->data[imx] = zero;
+                            pmatb->data[imb]->get_type() == OpTypes::Zero)
                             continue;
-                        }
                         vector<shared_ptr<OpElement<S, FL>>> ppas;
                         vector<shared_ptr<OpElement<S, FL>>> ppbs;
                         if (pmata->data[ima]->get_type() == OpTypes::Elem)
@@ -375,6 +413,115 @@ template <typename S, typename FL> struct StackedMPO : MPO<S, FL> {
                                                 p->strings[j]->factor)));
                         } else
                             assert(false);
+                        const S qal =
+                            (mpoa->op->q_label -
+                             dynamic_pointer_cast<OpElement<S, FL>>(
+                                 mpoa->right_operator_names[m]
+                                     ->data[pmata->indices[ima].first])
+                                 ->q_label)[0];
+                        const S qbl =
+                            (mpob->op->q_label -
+                             dynamic_pointer_cast<OpElement<S, FL>>(
+                                 mpob->right_operator_names[m]
+                                     ->data[pmatb->indices[imb].first])
+                                 ->q_label)[0];
+                        const S qar =
+                            dynamic_pointer_cast<OpElement<S, FL>>(
+                                mpoa->left_operator_names[m]
+                                    ->data[pmata->indices[ima].second])
+                                ->q_label;
+                        const S qbr =
+                            dynamic_pointer_cast<OpElement<S, FL>>(
+                                mpob->left_operator_names[m]
+                                    ->data[pmatb->indices[imb].second])
+                                ->q_label;
+                        for (int il = merge_offs_l[ilz];
+                             il < merge_offs_l[ilz + 1]; il++)
+                            for (int ir = merge_offs_r[irz];
+                                 ir < merge_offs_r[irz + 1]; ir++) {
+                                const S ql = merge_qs_l[il],
+                                        qr = merge_qs_r[ir];
+                                map<S, shared_ptr<SparseMatrix<S, FL>>> xmats;
+                                for (const auto xpa : ppas)
+                                    for (const auto xpb : ppbs) {
+                                        shared_ptr<SparseMatrix<S, FL>> mata =
+                                            mpoa->tensors[m]->ops.at(abs_value(
+                                                (shared_ptr<OpExpr<S>>)xpa));
+                                        shared_ptr<SparseMatrix<S, FL>> matb =
+                                            mpob->tensors[m]->ops.at(abs_value(
+                                                (shared_ptr<OpExpr<S>>)xpb));
+                                        const FL phase =
+                                            mata->info->delta_quantum
+                                                        .is_fermion() &&
+                                                    qbl.is_fermion()
+                                                ? -1
+                                                : 1;
+                                        const S xqs =
+                                            xpa->q_label + xpb->q_label;
+                                        for (int iq = 0; iq < xqs.count();
+                                             iq++) {
+                                            const S q = xqs[iq];
+
+                                            if (q.combine(qr, ql) ==
+                                                S(S::invalid))
+                                                continue;
+
+                                            const FP factor =
+                                                (FP)(sqrt(1.0 *
+                                                          qar.multiplicity() *
+                                                          qbr.multiplicity() *
+                                                          ql.multiplicity() *
+                                                          q.multiplicity()) *
+                                                     MPO<S, FL>::tf->opf->cg
+                                                         ->wigner_9j(
+                                                             qal, xpa->q_label,
+                                                             qar, qbl,
+                                                             xpb->q_label, qbr,
+                                                             ql, q, qr));
+
+                                            if (abs(factor) < TINY ||
+                                                site_op_infos_mp[m].at(q)->n ==
+                                                    0)
+                                                continue;
+
+                                            shared_ptr<SparseMatrix<S, FL>>
+                                                &xmat = xmats[q];
+
+                                            if (xmat == nullptr) {
+                                                xmat = make_shared<
+                                                    SparseMatrix<S, FL>>(
+                                                    xd_alloc);
+                                                xmat->allocate(
+                                                    site_op_infos_mp[m].at(q));
+                                            }
+
+                                            MPO<S, FL>::tf->opf->product(
+                                                0, mata, matb, xmat,
+                                                phase * factor * xpa->factor *
+                                                    xpb->factor);
+                                        }
+                                    }
+
+                                for (auto &p : xmats) {
+                                    loc_idxs[tid].push_back(make_pair(il, ir));
+                                    loc_q_labels[tid].push_back(p.first);
+                                    loc_mats[tid].push_back(p.second);
+                                }
+                            }
+                    }
+                }
+
+                size_t nnz = 0;
+                for (const auto &v : loc_mats)
+                    nnz += v.size();
+
+                pmat->indices.reserve(nnz), pmat->data.reserve(nnz),
+                    opt->ops.reserve(nnz);
+
+                size_t imx = 0;
+
+                for (size_t ip = 0; ip < loc_mats.size(); ip++)
+                    for (size_t i = 0; i < loc_mats[ip].size(); i++) {
                         shared_ptr<OpElement<S, FL>> opel =
                             make_shared<OpElement<S, FL>>(
                                 OpNames::X,
@@ -383,40 +530,12 @@ template <typename S, typename FL> struct StackedMPO : MPO<S, FL> {
                                            (uint16_t)(imx / 1000 % 1000),
                                            (uint16_t)(imx % 1000)},
                                           {}),
-                                ppas[0]->q_label + ppbs[0]->q_label);
-                        shared_ptr<SparseMatrix<S, FL>> xmat =
-                            make_shared<SparseMatrix<S, FL>>(xd_alloc);
-                        const S q = (ppas[0]->q_label + ppbs[0]->q_label)[0];
-                        xmat->allocate(site_op_infos_mp[m].at(q));
-                        for (const auto xpa : ppas)
-                            for (const auto xpb : ppbs) {
-                                shared_ptr<SparseMatrix<S, FL>> mata =
-                                    mpoa->tensors[m]->ops.at(
-                                        abs_value((shared_ptr<OpExpr<S>>)xpa));
-                                shared_ptr<SparseMatrix<S, FL>> matb =
-                                    mpob->tensors[m]->ops.at(
-                                        abs_value((shared_ptr<OpExpr<S>>)xpb));
-                                const FL phase =
-                                    mata->info->delta_quantum.is_fermion() &&
-                                            dynamic_pointer_cast<
-                                                OpElement<S, FL>>(
-                                                mpob->right_operator_names[m]
-                                                    ->data[pmatb->indices[imb]
-                                                               .first])
-                                                ->q_label.is_fermion()
-                                        ? -1
-                                        : 1;
-                                MPO<S, FL>::tf->opf->product(
-                                    0, mata, matb, xmat,
-                                    phase * xpa->factor * xpb->factor);
-                            }
-                        pmat->data[imx] = opel;
-                        mats[imx] = xmat;
+                                loc_q_labels[ip][i]);
+                        pmat->indices.push_back(loc_idxs[ip][i]);
+                        pmat->data.push_back(opel);
+                        opt->ops[opel] = loc_mats[ip][i];
+                        imx++;
                     }
-                }
-                opt->ops.reserve(nimx);
-                for (size_t imx = 0; imx < nimx; imx++)
-                    opt->ops[abs_value(pmat->data[imx])] = mats[imx];
                 opt->lmat = opt->rmat = pmat;
             }
             if (mpoa->tensors[m]->ops.count(i_op) &&
